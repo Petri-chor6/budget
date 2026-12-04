@@ -455,7 +455,7 @@ var DB_STORE = 'state';
 var DB_KEY = 'main';
 var SS_ACTIVE = 'gifticon.lastActive';
 var PIN_LEN = 6;
-var PIN_HASH = 'a8bb3ebcfc92834fabfd83330b98ca8006ed4b8a1f9ea48b0e9e41f004e2368d'; /* 010801 SHA-256 */
+var PIN_HASH = 'a8bb3ebcfc92834fabfd83330b98ca8006ed4b8a1f9ea48b0e9e41f004e2368d'; /* PIN의 SHA-256 — 평문은 파일에 저장하지 않음 */
 var TESS_CDN = 'https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js';
 var TESS_LANG_PATH = 'https://tessdata.projectnaptha.com/4.0.0_fast';
 
@@ -1631,6 +1631,7 @@ function openDeduct(c){
         return '<button type="button" class="chip" data-quick="' + v + '" data-testid="deduct-chip-' + v + '">-' + v.toLocaleString('ko-KR') + '</button>';
       }).join('') +
       '<button type="button" class="chip" data-quick="all" data-testid="deduct-chip-all">전액</button>' +
+      '<button type="button" class="chip" data-quick="custom" data-testid="deduct-chip-custom">직접 입력</button>' +
     '</div>' +
     '<div class="field"><label for="deductDate">차감 날짜</label>' +
       '<input id="deductDate" data-testid="deduct-date" type="date" value="' + today + '"></div>' +
@@ -1648,8 +1649,13 @@ function openDeduct(c){
       $$('#sheetBody [data-quick]').forEach(function(b){
         b.onclick = function(){
           var v = b.dataset.quick;
-          $('#deductAmt').value = v === 'all' ? (c.balance != null ? c.balance : 0) : v;
           $$('#deductChips .chip').forEach(function(x){ x.classList.toggle('active', x === b); });
+          if (v === 'custom') {
+            $('#deductAmt').value = '';
+            $('#deductAmt').focus();
+            return;
+          }
+          $('#deductAmt').value = v === 'all' ? (c.balance != null ? c.balance : 0) : v;
         };
       });
       $('#btnDeduct').onclick = async function(){
@@ -2126,7 +2132,7 @@ function openHelp(){
 }
 
 /* =========================================================
-   12. 잠금 (PIN 010801 · 유예)
+   12. 잠금 (PIN · 유예)
    ========================================================= */
 function graceMs(){ return Math.max(0, Number(prefs.graceMin) || 0) * 60000; }
 function markActive(){
