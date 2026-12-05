@@ -12,6 +12,8 @@
 <meta name="apple-mobile-web-app-title" content="기프티콘 지갑">
 <meta name="format-detection" content="telephone=no">
 <meta name="description" content="기프티콘을 폰 안에만 저장하고 만료일·잔액을 관리하는 앱">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob: https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' https://cdn.jsdelivr.net https://tessdata.projectnaptha.com; worker-src 'self' blob:; child-src 'self' blob:; media-src 'self' blob: data:; object-src 'none'; base-uri 'self'; form-action 'none'">
 <link rel="manifest" href="manifest.json">
 <link rel="apple-touch-icon" sizes="180x180" href="apple-touch-icon.png">
 <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
@@ -455,13 +457,21 @@ body.pres-open .toast{bottom:calc(env(safe-area-inset-bottom) + 186px)}
 var LS_KEY = 'gifticon.wallet.v1';          /* v1과 동일 키 (하위 호환) */
 var LS_MEM = 'gifticon.wallet.memberships.v1';
 var LS_PREF = 'gifticon.wallet.prefs.v1';
+var LS_GUARD = 'gifticon.wallet.guard.v1';  /* 실패 횟수·쿨다운 (새로고침으로 초기화되지 않게) */
+var LS_KDF = 'gifticon.wallet.kdf.v1';      /* 암호화 키 파생용 salt (비밀 아님) */
 var DB_NAME = 'gifticonWalletDB';
+var DB_VERSION = 2;
 var DB_STORE = 'state';
+var DB_KEYS = 'keys';
 var DB_KEY = 'main';
+var DB_KEYNAME = 'dataKey';
 var SS_ACTIVE = 'gifticon.lastActive';
 var PIN_LEN = 6;
-var PIN_HASH = 'a8bb3ebcfc92834fabfd83330b98ca8006ed4b8a1f9ea48b0e9e41f004e2368d'; /* PIN의 SHA-256 — 평문은 파일에 저장하지 않음 */
+var KDF_ITER = 100000;
+var PIN_SALT = 'rPR2bF6kM75yixqyUjPWwQ==';
+var PIN_VERIFIER = '58cd09b4993906c175d603cd1917bc262f6e749d0efa91ef96e5ba5ec9b6a881';
 var TESS_CDN = 'https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js';
+var TESS_SRI = 'sha384-GJqSu7vueQ9qN0E9yLPb3Wtpd7OrgK8KmYzC8T1IysG1bcvxvIO4qtYR/D3A991F';
 var TESS_LANG_PATH = 'https://tessdata.projectnaptha.com/4.0.0_fast';
 
 var CATS = [
@@ -506,6 +516,12 @@ var pinBuf = '';
 var pinBusy = false;
 var pinFails = 0;
 var pinCooldown = 0;
+var cooldownTimer = null;
+var dataKey = null;      /* 잠금 해제 때 파생한 AES-GCM 키 (extractable:false) */
+var keySalt = '';        /* dataKey 파생에 쓴 salt */
+var lastKeyWrite = 0;
+var guardExpiresAt = 0;
+var migratedNeeded = false;
 var hiddenAt = 0;
 var lastActive = 0;
 var toastTimer = null;
@@ -636,10 +652,11 @@ function openDB(){
   if (dbPromise) return dbPromise;
   dbPromise = new Promise(function(res, rej){
     if (!('indexedDB' in window)) { rej(new Error('no-idb')); return; }
-    var req = indexedDB.open(DB_NAME, 1);
+    var req = indexedDB.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = function(){
       var db = req.result;
       if (!db.objectStoreNames.contains(DB_STORE)) db.createObjectStore(DB_STORE);
+      if (!db.objectStoreNames.contains(DB_KEYS)) db.createObjectStore(DB_KEYS);
     };
     req.onsuccess = function(){ res(req.result); };
     req.onerror = function(){ rej(req.error || new Error('idb-open')); };
@@ -672,23 +689,123 @@ async function idbSet(payload){
     return true;
   } catch (e) { return false; }
 }
+
+/* ---------- 암호화 키 보관소 (잠금 해제 키를 꺼내기 좋게) ---------- */
+function keyStoreOp(mode, fn){
+  return openDB().then(function(db){
+    return new Promise(function(res, rej){
+      var tx = db.transaction(DB_KEYS, mode);
+      var store = tx.objectStore(DB_KEYS);
+      var out;
+      try { out = fn(store); } catch (e) { rej(e); return; }
+      tx.oncomplete = function(){ res(out && typeof out === 'object' && 'result' in out ? out.result : out); };
+      tx.onerror = function(){ rej(tx.error); };
+      tx.onabort = function(){ rej(tx.error); };
+    });
+  });
+}
+async function keyStoreGet(){
+  try {
+    return await keyStoreOp('readonly', function(store){
+      var r = { result: null };
+      var g = store.get(DB_KEYNAME);
+      g.onsuccess = function(){ r.result = g.result || null; };
+      return r;
+    });
+  } catch (e) { return null; }
+}
+async function keyStoreSet(rec){
+  try {
+    return await keyStoreOp('readwrite', function(store){ store.put(rec, DB_KEYNAME); return true; });
+  } catch (e) { return false; }
+}
+async function keyStoreClear(){
+  lastKeyWrite = 0;
+  try {
+    return await keyStoreOp('readwrite', function(store){ store.delete(DB_KEYNAME); return true; });
+  } catch (e) { return false; }
+}
+
+/* ---------- 암호화 (AES-GCM · PBKDF2) ---------- */
+var te = new TextEncoder();
+var td = new TextDecoder();
+function bytesToB64(u8){
+  var s = '', chunk = 0x8000;
+  for (var i = 0; i < u8.length; i += chunk) {
+    s += String.fromCharCode.apply(null, u8.subarray(i, i + chunk));
+  }
+  return btoa(s);
+}
+function b64ToBytes(b64){
+  var s = atob(String(b64 || ''));
+  var u8 = new Uint8Array(s.length);
+  for (var i = 0; i < s.length; i++) u8[i] = s.charCodeAt(i);
+  return u8;
+}
+function cryptoOK(){ return !!(window.crypto && crypto.subtle && crypto.getRandomValues); }
+function isEnvelope(x){
+  return !!(x && typeof x === 'object' && x.v === 2 && x.enc === 'AES-GCM' && typeof x.ct === 'string' && typeof x.iv === 'string');
+}
+async function derivePinVerifier(pin){
+  var base = await crypto.subtle.importKey('raw', te.encode(pin), { name: 'PBKDF2' }, false, ['deriveBits']);
+  var bits = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', salt: b64ToBytes(PIN_SALT), iterations: KDF_ITER, hash: 'SHA-256' }, base, 256);
+  return bytesToHex(new Uint8Array(bits));
+}
+async function deriveDataKey(pin, saltB64){
+  var base = await crypto.subtle.importKey('raw', te.encode(pin), { name: 'PBKDF2' }, false, ['deriveKey']);
+  return crypto.subtle.deriveKey(
+    { name: 'PBKDF2', salt: b64ToBytes(saltB64), iterations: KDF_ITER, hash: 'SHA-256' },
+    base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+}
+async function encryptPayload(obj){
+  if (!dataKey) throw new Error('locked');
+  var iv = crypto.getRandomValues(new Uint8Array(12));
+  var ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv }, dataKey, te.encode(JSON.stringify(obj)));
+  return {
+    v: 2, enc: 'AES-GCM', kdf: 'PBKDF2-SHA256', iter: KDF_ITER, salt: keySalt || null,
+    iv: bytesToB64(iv), ct: bytesToB64(new Uint8Array(ct)), savedAt: Date.now()
+  };
+}
+async function decryptPayload(env){
+  if (!dataKey) throw new Error('locked');
+  var plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64ToBytes(env.iv) }, dataKey, b64ToBytes(env.ct));
+  return JSON.parse(td.decode(plain));
+}
+function readKdf(){
+  try {
+    var raw = localStorage.getItem(LS_KDF);
+    if (!raw) return null;
+    var o = JSON.parse(raw);
+    if (o && typeof o.salt === 'string' && o.salt.length >= 16) return o;
+  } catch (e) {}
+  return null;
+}
+function ensureKdf(){
+  var k = readKdf();
+  if (k) return k;
+  var o = { v: 1, iter: KDF_ITER, salt: bytesToB64(crypto.getRandomValues(new Uint8Array(16))) };
+  try { localStorage.setItem(LS_KDF, JSON.stringify(o)); } catch (e) {}
+  return o;
+}
 function readLS(){
   try {
     var raw = localStorage.getItem(LS_KEY);
     if (!raw) return null;
-    var obj = JSON.parse(raw);
-    if (!obj || !Array.isArray(obj.coupons)) return null;
-    return obj;
+    return JSON.parse(raw);
   } catch (e) { return null; }
 }
-function readMemberships(){
+function readMemRaw(){
   try {
     var raw = localStorage.getItem(LS_MEM);
-    if (!raw) return [];
-    var obj = JSON.parse(raw);
-    var arr = Array.isArray(obj) ? obj : (obj && Array.isArray(obj.items) ? obj.items : []);
-    return arr.map(normMember).filter(Boolean);
-  } catch (e) { return []; }
+    if (!raw) return null;
+    return JSON.parse(raw);
+  } catch (e) { return null; }
+}
+function membersFrom(obj){
+  var arr = Array.isArray(obj) ? obj : (obj && Array.isArray(obj.items) ? obj.items : null);
+  if (!arr) return null;
+  return arr.map(normMember).filter(Boolean);
 }
 function readPrefs(){
   try {
@@ -702,9 +819,11 @@ function readPrefs(){
 function writePrefs(){
   try { localStorage.setItem(LS_PREF, JSON.stringify(prefs)); } catch (e) {}
 }
-function writeMemberships(){
+async function writeMemberships(){
+  if (!dataKey) return false;
   try {
-    localStorage.setItem(LS_MEM, JSON.stringify({ v: 1, savedAt: Date.now(), items: memberships }));
+    var env = await encryptPayload({ v: 2, savedAt: Date.now(), items: memberships });
+    localStorage.setItem(LS_MEM, JSON.stringify(env));
     return true;
   } catch (e) { return false; }
 }
@@ -721,15 +840,16 @@ function minimalCoupon(c){
     createdAt: c.createdAt, updatedAt: c.updatedAt, history: c.history || [], category: c.category || null
   };
 }
-function writeLS(payload){
+async function writeLS(payload){
   var attempts = [
-    { data: { v: 1, savedAt: payload.savedAt, coupons: payload.coupons.map(slimCoupon) }, mode: 'full' },
-    { data: { v: 1, savedAt: payload.savedAt, coupons: payload.coupons.map(function(c){ var s = slimCoupon(c); s.thumb = null; return s; }) }, mode: 'slim' },
-    { data: { v: 1, savedAt: payload.savedAt, coupons: payload.coupons.map(minimalCoupon) }, mode: 'meta' }
+    { data: { v: 2, savedAt: payload.savedAt, coupons: payload.coupons.map(slimCoupon) }, mode: 'full' },
+    { data: { v: 2, savedAt: payload.savedAt, coupons: payload.coupons.map(function(c){ var s = slimCoupon(c); s.thumb = null; return s; }) }, mode: 'slim' },
+    { data: { v: 2, savedAt: payload.savedAt, coupons: payload.coupons.map(minimalCoupon) }, mode: 'meta' }
   ];
   for (var i = 0; i < attempts.length; i++) {
     try {
-      localStorage.setItem(LS_KEY, JSON.stringify(attempts[i].data));
+      var env = await encryptPayload(attempts[i].data);
+      localStorage.setItem(LS_KEY, JSON.stringify(env));
       lsMode = attempts[i].mode;
       return true;
     } catch (e) { /* 용량 초과 → 더 가벼운 사본 */ }
@@ -739,10 +859,15 @@ function writeLS(payload){
 }
 async function persist(){
   savedAt = Date.now();
-  var payload = { v: 1, savedAt: savedAt, coupons: coupons };
+  if (!dataKey) return { ls: false, idb: false };
+  var payload = { v: 2, savedAt: savedAt, coupons: coupons };
   var lsOK = false;
-  try { lsOK = writeLS(payload); } catch (e) { lsOK = false; }
-  var idbOK = await idbSet({ v: 1, savedAt: savedAt, coupons: coupons });
+  try { lsOK = await writeLS(payload); } catch (e) { lsOK = false; }
+  var idbOK = false;
+  try {
+    var env = await encryptPayload(payload);
+    idbOK = await idbSet(env);
+  } catch (e) { idbOK = false; }
   updateSaveNote(lsOK, idbOK);
   updateStorageNote();
   return { ls: lsOK, idb: idbOK };
@@ -828,37 +953,70 @@ function pushHistory(c, entry){
   if (c.history.length > 80) c.history = c.history.slice(-80);
 }
 
-/* ---------- 시작 시 자동 복구 ---------- */
+/* ---------- 시작 시 자동 복구 (잠금 해제 후에만 호출) ---------- */
 async function loadAll(){
   var ls = readLS();
   var idb = null;
   try { idb = await idbGet(); } catch (e) { idb = null; }
-  var lsList = (ls && Array.isArray(ls.coupons)) ? ls.coupons.map(normCoupon).filter(Boolean) : [];
-  var idbList = (idb && Array.isArray(idb.coupons)) ? idb.coupons.map(normCoupon).filter(Boolean) : [];
+  var lsList = [], idbList = [], lsSaved = 0, idbSaved = 0, encErrors = 0, encSeen = false;
+  if (isEnvelope(ls)) {
+    encSeen = true;
+    try {
+      var lp = await decryptPayload(ls);
+      if (lp && Array.isArray(lp.coupons)) { lsList = lp.coupons.map(normCoupon).filter(Boolean); lsSaved = lp.savedAt || 0; }
+    } catch (e) { encErrors++; }
+  } else if (ls && Array.isArray(ls.coupons)) {
+    lsList = ls.coupons.map(normCoupon).filter(Boolean);
+    lsSaved = ls.savedAt || 0;
+    migratedNeeded = true;
+  }
+  if (isEnvelope(idb)) {
+    encSeen = true;
+    try {
+      var ip = await decryptPayload(idb);
+      if (ip && Array.isArray(ip.coupons)) { idbList = ip.coupons.map(normCoupon).filter(Boolean); idbSaved = ip.savedAt || 0; }
+    } catch (e) { encErrors++; }
+  } else if (idb && Array.isArray(idb.coupons)) {
+    idbList = idb.coupons.map(normCoupon).filter(Boolean);
+    idbSaved = idb.savedAt || 0;
+    migratedNeeded = true;
+  }
+  if (encSeen && !lsList.length && !idbList.length && encErrors) return false;
   var msg = '';
-
   if (!lsList.length && !idbList.length) {
     coupons = [];
-    savedAt = Math.max((ls && ls.savedAt) || 0, (idb && idb.savedAt) || 0);
+    savedAt = Math.max(lsSaved, idbSaved);
   } else if (lsList.length && !idbList.length) {
     coupons = lsList;
-    savedAt = (ls && ls.savedAt) || Date.now();
+    savedAt = lsSaved || Date.now();
     msg = 'localStorage 사본에서 <b>' + coupons.length + '개</b>를 복구했어요.';
   } else if (!lsList.length && idbList.length) {
     coupons = idbList;
-    savedAt = (idb && idb.savedAt) || Date.now();
+    savedAt = idbSaved || Date.now();
     msg = 'IndexedDB 사본에서 <b>' + coupons.length + '개</b>를 복구했어요.';
   } else {
     coupons = mergeLists(lsList, idbList);
-    savedAt = Math.max((ls && ls.savedAt) || 0, (idb && idb.savedAt) || 0);
+    savedAt = Math.max(lsSaved, idbSaved);
     var hasPhotoLs = lsList.some(function(c){ return !!c.thumb; });
     var hasPhotoIdb = idbList.some(function(c){ return !!c.thumb; });
     if (!hasPhotoLs && hasPhotoIdb) msg = '사진은 IndexedDB 사본에서 불러왔어요.';
   }
-  memberships = readMemberships();
+  var memRaw = readMemRaw();
+  var memList = null;
+  if (isEnvelope(memRaw)) {
+    try {
+      var mp = await decryptPayload(memRaw);
+      memList = membersFrom(mp);
+    } catch (e) { memList = null; }
+  } else if (memRaw) {
+    memList = membersFrom(memRaw);
+    if (memList) migratedNeeded = true;
+  }
+  memberships = memList || [];
   prefs = readPrefs();
   if (msg) pendingBanner = msg;
   booted = true;
+  return true;
 }
 function availableList(){
   return coupons.filter(function(c){ return !c.used && diffDays(c.expiry) >= 0; });
@@ -1310,6 +1468,7 @@ function loadScriptOnce(src){
     var s = document.createElement('script');
     var done = false;
     s.src = src; s.async = true;
+    if (src === TESS_CDN) { s.integrity = TESS_SRI; s.crossOrigin = 'anonymous'; }
     s.onload = function(){ if (!done) { done = true; res(); } };
     s.onerror = function(){ if (!done) { done = true; rej(new Error('script-load-failed')); } };
     setTimeout(function(){ if (!done) { done = true; rej(new Error('script-timeout')); } }, 20000);
@@ -1881,7 +2040,7 @@ function openMemberForm(existing){
     }
   });
 }
-function saveMember(){
+async function saveMember(){
   var brand = $('#m-brand').value.trim();
   var name = $('#m-name').value.trim();
   var number = digitsOf($('#m-number').value);
@@ -1898,7 +2057,7 @@ function saveMember(){
   } else {
     memberships.push({ id: uid('m'), brand: brand, name: name, number: number, memo: memo, createdAt: now, updatedAt: now });
   }
-  writeMemberships();
+  await writeMemberships();
   toast(memberEdit ? '멤버십을 수정했어요' : '멤버십을 추가했어요');
   if (pres.kind === 'member') paintPresenter();
   openMemberships();
@@ -1908,10 +2067,10 @@ function deleteMember(m){
     title: '멤버십 삭제',
     message: '<b>' + esc(m.brand) + '</b> 카드를 삭제할까요?',
     confirmLabel: '삭제', danger: true
-  }).then(function(ok){
+  }).then(async function(ok){
     if (!ok) { openMemberships(); return; }
     memberships = memberships.filter(function(x){ return x.id !== m.id; });
-    writeMemberships();
+    await writeMemberships();
     if (pres.kind === 'member' && pres.id === m.id) closePresenter();
     toast('멤버십을 삭제했어요');
     openMemberships();
@@ -1985,7 +2144,7 @@ async function importJSONFile(file){
           var cur = memberships.filter(function(x){ return x.id === m.id || x.number === m.number; })[0];
           if (!cur) memberships.push(m);
         });
-        writeMemberships();
+        await writeMemberships();
         await persist();
         render();
         closeSheet();
@@ -2000,7 +2159,7 @@ async function importJSONFile(file){
         if (!ok) return;
         coupons = incoming.slice();
         if (incMembers.length) memberships = incMembers.slice();
-        writeMemberships();
+        await writeMemberships();
         await persist();
         render();
         closeSheet();
@@ -2029,7 +2188,11 @@ async function storageInfo(){
   var info = { lsKB: Math.round(lsBytes() / 1024), usage: null, quota: null, idbN: 0 };
   try {
     var idb = await idbGet();
-    info.idbN = (idb && Array.isArray(idb.coupons)) ? idb.coupons.length : 0;
+    if (isEnvelope(idb)) {
+      try { var ip = await decryptPayload(idb); info.idbN = (ip && Array.isArray(ip.coupons)) ? ip.coupons.length : 0; } catch (e) { info.idbN = 0; }
+    } else {
+      info.idbN = (idb && Array.isArray(idb.coupons)) ? idb.coupons.length : 0;
+    }
   } catch (e) {}
   if (navigator.storage && navigator.storage.estimate) {
     try {
@@ -2072,7 +2235,7 @@ async function openSettings(){
     '<div class="kv"><span>마지막 저장</span><span>' + esc(savedLabel()) + '</span></div>' +
     '<div class="kv"><span>저장 용량</span><span data-testid="storage-usage">' + esc(capLine) + '</span></div>' +
     '<div class="bar-usage"><i style="width:' + (pct || (info.lsKB > 0 ? 4 : 0)) + '%"></i></div>' +
-    '<p class="tiny" style="margin-top:8px">사진은 자동으로 줄여(최대 1400px JPEG) 저장해요. 큰 사진은 IndexedDB에, 가벼운 사본은 localStorage에 이중 저장되어 한쪽이 비면 앱을 열 때 자동 복구합니다.</p>' +
+    '<p class="tiny" style="margin-top:8px">사진은 자동으로 줄여(최대 1400px JPEG) 저장해요. 모든 사본은 PIN에서 파생한 키로 암호화되어 저장되고, 큰 사진은 IndexedDB에, 가벼운 사본은 localStorage에 이중 저장되어 한쪽이 비면 앱을 열 때 자동 복구합니다.</p>' +
 
     '<div class="list-head">백업</div>' +
     '<div class="acts">' +
@@ -2083,14 +2246,14 @@ async function openSettings(){
     '<div class="list-head">잠금</div>' +
     '<div class="field"><label for="graceSel">다시 묻지 않는 시간 (탭 전환·재진입)</label>' +
       '<select id="graceSel" data-testid="grace-select">' + graceOpts + '</select></div>' +
-    '<p class="tiny" style="margin-top:6px">새 브라우저·새 세션이거나 이 시간이 지나면 다시 PIN을 묻습니다.</p>' +
+    '<p class="tiny" style="margin-top:6px">잠금을 풀면 이 시간 동안은 다시 묻지 않아요. 새 브라우저·새 세션이거나 이 시간이 지나면 다시 PIN을 묻습니다. 저장된 쿠폰은 PIN으로만 풀리는 AES-256-GCM 암호문이라 PIN 없이는 화면에 올라오지 않아요.</p>' +
     '<div class="acts" style="margin-top:10px"><button class="act" id="btnLockNow" data-testid="btn-lock-now">🔒 지금 잠그기</button>' +
       '<button class="act" id="btnHelp" data-testid="btn-help">홈 화면 추가 방법</button></div>' +
 
     '<div class="list-head">도움말</div>' +
-    '<p class="tiny">쿠폰·사진·멤버십 번호는 이 브라우저의 localStorage와 IndexedDB에만 저장되고 서버로 보내지 않아요. 브라우저 기록·사이트 데이터를 지우면 함께 사라지니 가끔 JSON 백업을 받아 두세요.</p>' +
+    '<p class="tiny">쿠폰·사진·멤버십 번호는 PIN에서 파생한 키(AES-256-GCM)로 암호화해 이 브라우저의 localStorage와 IndexedDB에만 저장하고 서버로 보내지 않아요. 브라우저 기록·사이트 데이터를 지우면 복호화 키와 함께 사라지니 가끔 JSON 백업을 받아 두세요.</p>' +
     '<div style="margin-top:12px"><button class="btn danger block" id="btnWipe" data-testid="btn-wipe">모든 기프티콘 삭제</button></div>' +
-    '<p class="tiny" style="margin-top:14px">기프티콘 지갑 v2 · 서버 전송 없음 · 로그인·광고·분석 도구 없음</p>';
+    '<p class="tiny" style="margin-top:14px">기프티콘 지갑 v2.1 · 암호화 저장 · 서버 전송 없음 · 로그인·광고·분석 도구 없음</p>';
 
   openSheet({
     title: '설정',
@@ -2133,7 +2296,7 @@ function openHelp(){
     '<div class="list-head">계산대에서</div>' +
     '<p class="tiny">쿠폰 카드의 <b>쿠폰 열기</b>를 누르면 흰 화면에 번호·사진·남은 잔액이 크게 나와요. 아래 버튼으로 바로 사용 완료·잔액 차감을 하고, 적립이 필요하면 <b>멤버십 카드</b>를 눌러 전환하세요.</p>' +
     '<div class="list-head">저장 위치</div>' +
-    '<p class="tiny">모든 내용은 이 폰의 브라우저 저장소에만 있어요. 사진은 자동으로 줄여서 저장하고, IndexedDB와 localStorage에 이중 저장해 한쪽이 비어도 복구합니다.</p>';
+    '<p class="tiny">모든 내용은 PIN으로만 풀리는 암호문으로 이 폰의 브라우저 저장소에만 있어요. 사진은 자동으로 줄여서 저장하고, IndexedDB와 localStorage에 이중 저장해 한쪽이 비어도 복구합니다.</p>';
   openSheet({
     title: '도움말',
     body: body,
@@ -2149,6 +2312,36 @@ function graceMs(){ return Math.max(0, Number(prefs.graceMin) || 0) * 60000; }
 function markActive(){
   lastActive = Date.now();
   try { sessionStorage.setItem(SS_ACTIVE, String(lastActive)); } catch (e) {}
+  if (dataKey && Date.now() - lastKeyWrite > 20000) storeSessionKey();
+}
+/* 유예 시간 동안 PIN 없이 다시 열 수 있게, 파생 키(추출 불가)를 따로 보관 */
+async function storeSessionKey(){
+  if (!dataKey || !graceMs()) { keyStoreClear(); return; }
+  lastKeyWrite = Date.now();
+  await keyStoreSet({ key: dataKey, exp: Date.now() + graceMs() });
+}
+/* 실패 횟수·쿨다운은 localStorage에 남겨 새로고침해도 풀리지 않게 */
+function readGuard(){
+  try {
+    var raw = localStorage.getItem(LS_GUARD);
+    if (!raw) return { fails: 0, until: 0 };
+    var o = JSON.parse(raw) || {};
+    return { fails: Math.max(0, Math.min(999, Number(o.fails) || 0)), until: Number(o.until) || 0 };
+  } catch (e) { return { fails: 0, until: 0 }; }
+}
+function saveGuard(){
+  try { localStorage.setItem(LS_GUARD, JSON.stringify({ fails: pinFails, until: guardExpiresAt || 0 })); } catch (e) {}
+}
+function clearGuard(){
+  pinFails = 0;
+  guardExpiresAt = 0;
+  try { localStorage.removeItem(LS_GUARD); } catch (e) {}
+}
+function cooldownFor(n){
+  if (n >= 7) return 60;
+  if (n === 6) return 30;
+  if (n >= 5) return 10;
+  return 0;
 }
 function sessionFresh(){
   var g = graceMs();
@@ -2188,23 +2381,14 @@ function pushDigit(d){
   $('#pinErr').textContent = '';
   if (pinBuf.length === PIN_LEN) verifyPin();
 }
-async function verifyPin(){
-  pinBusy = true;
-  $('#pinErr').textContent = '확인 중…';
-  var entered = pinBuf;
-  var hash = '';
-  try { hash = await sha256Hex(entered); } catch (e) { hash = ''; }
-  if (hash && hash === PIN_HASH) {
-    pinBuf = '';
-    paintDots();
-    $('#pinErr').textContent = '';
-    pinBusy = false;
-    unlock(false);
-    return;
-  }
-  pinBusy = false;
-  pinBuf = '';
-  paintDots();
+function safeEqual(a, b){
+  a = String(a || ''); b = String(b || '');
+  if (a.length !== b.length) return false;
+  var diff = 0;
+  for (var i = 0; i < a.length; i++) diff |= (a.charCodeAt(i) ^ b.charCodeAt(i));
+  return diff === 0;
+}
+function registerPinFail(){
   pinFails += 1;
   var inner = $('.lock-inner');
   if (inner) {
@@ -2213,33 +2397,91 @@ async function verifyPin(){
   }
   $('#pinErr').textContent = 'PIN이 맞지 않아요. 다시 입력해 주세요.';
   try { if (navigator.vibrate) navigator.vibrate(60); } catch (e) {}
-  if (pinFails >= 5) startCooldown(10);
+  var sec = cooldownFor(pinFails);
+  if (sec) {
+    guardExpiresAt = Date.now() + sec * 1000;
+    saveGuard();
+    startCooldown(sec);
+  } else {
+    saveGuard();
+  }
+}
+async function verifyPin(){
+  if (pinBusy || pinCooldown) return;
+  pinBusy = true;
+  var entered = pinBuf;
+  $('#pinErr').textContent = '확인 중…';
+  var ok = false;
+  try {
+    var verifier = await derivePinVerifier(entered);
+    ok = safeEqual(verifier, PIN_VERIFIER);
+  } catch (e) { ok = false; }
+  if (!ok) {
+    pinBusy = false;
+    pinBuf = '';
+    paintDots();
+    registerPinFail();
+    return;
+  }
+  var migrated = false;
+  try {
+    var kdf = ensureKdf();
+    dataKey = await deriveDataKey(entered, kdf.salt);
+    keySalt = kdf.salt;
+    var loaded = await loadAll();
+    if (!loaded) throw new Error('decrypt-failed');
+    if (migratedNeeded) {
+      migrated = true;
+      await persist();
+      await writeMemberships();
+      migratedNeeded = false;
+    }
+    clearGuard();
+    pinBuf = '';
+    paintDots();
+    $('#pinErr').textContent = '';
+    await storeSessionKey();
+    pinBusy = false;
+    render();
+    unlock(migrated);
+  } catch (e) {
+    dataKey = null;
+    keySalt = '';
+    pinBuf = '';
+    paintDots();
+    pinBusy = false;
+    $('#pinErr').textContent = '저장된 내용을 열지 못했어요. 잠시 후 다시 시도해 주세요.';
+  }
 }
 function startCooldown(sec){
-  pinCooldown = sec;
+  pinCooldown = Math.max(1, Math.round(sec));
+  if (!guardExpiresAt || guardExpiresAt < Date.now()) guardExpiresAt = Date.now() + pinCooldown * 1000;
   var keys = $$('#keypad .key');
   keys.forEach(function(k){ k.disabled = true; });
-  $('#pinErr').textContent = '잠시 후 다시 시도해 주세요 (' + sec + '초)';
-  var t = setInterval(function(){
+  $('#pinErr').textContent = '잠시 후 다시 시도해 주세요 (' + pinCooldown + '초)';
+  if (cooldownTimer) clearInterval(cooldownTimer);
+  cooldownTimer = setInterval(function(){
     pinCooldown -= 1;
     if (pinCooldown <= 0) {
-      clearInterval(t);
+      clearInterval(cooldownTimer);
+      cooldownTimer = null;
+      pinCooldown = 0;
       keys.forEach(function(k){ k.disabled = false; });
+      if (guardExpiresAt && guardExpiresAt <= Date.now()) { guardExpiresAt = 0; saveGuard(); }
       $('#pinErr').textContent = '';
-      pinFails = 0;
     } else {
       $('#pinErr').textContent = '잠시 후 다시 시도해 주세요 (' + pinCooldown + '초)';
     }
   }, 1000);
 }
-function unlock(withToast){
+function unlock(migrated){
   document.body.classList.remove('locked');
   $('#lock').setAttribute('aria-hidden', 'true');
   $('#app').setAttribute('aria-hidden', 'false');
   pinFails = 0;
   markActive();
   render();
-  if (withToast) toast('잠금을 풀었어요');
+  if (migrated) toast('기존 기프티콘을 암호화해 옮겼어요');
   if (pendingBanner) {
     var msg = pendingBanner;
     pendingBanner = '';
@@ -2249,8 +2491,11 @@ function unlock(withToast){
 function lockApp(){
   pinBuf = '';
   pinBusy = false;
+  dataKey = null;
+  keySalt = '';
+  keyStoreClear();
   paintDots();
-  $('#pinErr').textContent = '';
+  if (!pinCooldown) $('#pinErr').textContent = '';
   try { sessionStorage.removeItem(SS_ACTIVE); } catch (e) {}
   closeSheet();
   closePresenter();
@@ -2446,24 +2691,54 @@ function bindShell(){
   });
 }
 
+async function trySilentUnlock(){
+  if (!sessionFresh()) return false;
+  var rec = null;
+  try { rec = await keyStoreGet(); } catch (e) { rec = null; }
+  var kdf = readKdf();
+  if (!rec || !rec.key || !kdf || !(rec.exp > Date.now())) {
+    await keyStoreClear();
+    return false;
+  }
+  dataKey = rec.key;
+  keySalt = kdf.salt;
+  var loaded = false;
+  try { loaded = await loadAll(); } catch (e) { loaded = false; }
+  if (!loaded) {
+    dataKey = null;
+    keySalt = '';
+    await keyStoreClear();
+    return false;
+  }
+  if (migratedNeeded) {
+    await persist();
+    await writeMemberships();
+    migratedNeeded = false;
+  }
+  render();
+  unlock(false);
+  return true;
+}
+
 async function init(){
   buildKeypad();
   paintDots();
   bindShell();
-  try {
-    await loadAll();
-  } catch (e) {
-    coupons = [];
-    updateSaveNote(false, false);
+  prefs = readPrefs();
+  var g = readGuard();
+  pinFails = g.fails;
+  if (g.until && g.until > Date.now()) {
+    guardExpiresAt = g.until;
+    startCooldown(Math.ceil((g.until - Date.now()) / 1000));
   }
-  render();
-  if (!booted) updateSaveNote(false, false);
-  else updateSaveNote(true, true);
-  if (sessionFresh()) {
-    unlock(false);
-  } else {
+  if (!cryptoOK()) {
     lockApp();
+    $('#pinErr').textContent = '이 브라우저에서는 암호화 저장을 쓸 수 없어요. https 주소로 열어 주세요.';
+    return;
   }
+  var opened = false;
+  try { opened = await trySilentUnlock(); } catch (e) { opened = false; }
+  if (!opened) lockApp();
 }
 
 document.addEventListener('DOMContentLoaded', init);
