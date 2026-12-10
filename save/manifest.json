@@ -1,7 +1,7 @@
 {
   "name": "거지 방지판",
-  "short_name": "거지 방지판",
-  "description": "유진 님의 72시간 구매 참기 거지 방지판",
+  "short_name": "거지방지판",
+  "description": "월 쇼핑 참기 · 무지출 도장판",
   "lang": "ko",
   "start_url": "./",
   "scope": "./",
