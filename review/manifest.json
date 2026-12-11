@@ -1,0 +1,25 @@
+{
+  "name": "리뷰 & 줄거리 편집기",
+  "short_name": "리뷰 편집기",
+  "description": "초안은 비서가, 다듬기와 복사는 여기서",
+  "lang": "ko",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#FFF3F7",
+  "theme_color": "#FFF3F7",
+  "icons": [
+    {
+      "src": "apple-touch-icon.png",
+      "sizes": "180x180",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}
